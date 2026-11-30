@@ -5,14 +5,19 @@ This module contains the main application UI class for the Instagram Manager
 with Apple UI design standards applied.
 """
 
+import glob
 import os
+import re
+import shutil
+import tempfile
 import tkinter as tk
+from datetime import datetime, timedelta
 import webbrowser
 import logging
 import threading
 from tkinter import ttk, filedialog, messagebox
 
-from instagram_manager.models.data_parser import InstagramDataParser
+from instagram_manager.models.data_parser import InstagramDataParser, export_date_from_filename
 from instagram_manager.ui.views.requests_view import RequestsTabView
 from instagram_manager.ui.views.pending_requests_view import PendingRequestsTabView
 from instagram_manager.ui.views.non_followers_view import NonFollowersTabView
@@ -36,7 +41,7 @@ class InstagramManagerApp:
         """
         self.root = root
         self.root.title("Instagram Manager")
-        self.root.geometry("900x600")
+        self.root.geometry("960x760")
         self.root.resizable(True, True)
         
         # Set app icon if available
@@ -52,7 +57,10 @@ class InstagramManagerApp:
         
         # Variables
         self.zip_path = tk.StringVar()
-        self.extract_dir = tk.StringVar()
+        self.earlier_zip_path = tk.StringVar()
+        self.range_mode = tk.StringVar(value="all")
+        self.range_from = tk.StringVar()
+        self.range_to = tk.StringVar()
         self.status_var = tk.StringVar(value="Ready")
         self.progress_var = tk.DoubleVar(value=0.0)
         
@@ -208,33 +216,59 @@ class InstagramManagerApp:
     def _create_file_section(self, parent):
         """
         Create the file selection and import section with Apple design.
-        
+
         Args:
             parent (ttk.Frame): Parent frame to add the section to
         """
         file_frame = ttk.LabelFrame(parent, text="Data Import", padding=15)
         file_frame.pack(fill=tk.X, pady=10)
-        
-        # Grid configuration for proper spacing
         file_frame.columnconfigure(1, weight=1)
-        
-        # File selection row
-        ttk.Label(file_frame, text="Instagram data export (.zip):").grid(row=0, column=0, sticky=tk.W, pady=10)
-        ttk.Entry(file_frame, textvariable=self.zip_path, width=50).grid(row=0, column=1, padx=10, pady=10, sticky=(tk.W, tk.E))
-        ttk.Button(file_frame, text="Choose File...", style="Secondary.TButton", command=self.browse_zip).grid(row=0, column=2, padx=10, pady=10)
-        
-        # Warning message with SF font
-        warning_label = ttk.Label(file_frame, 
-                                text="Please download HTML files (not JSON) from Instagram's 'Download Your Information' page",
-                                foreground="#FF3B30")  # Apple's red warning color
-        warning_label.grid(row=1, column=0, columnspan=3, sticky=tk.W, pady=10)
-        
-        # Button row with Apple-styled button
+
+        ttk.Label(file_frame, text="Instagram data export (.zip):").grid(row=0, column=0, sticky=tk.W, pady=6)
+        ttk.Entry(file_frame, textvariable=self.zip_path, width=50).grid(row=0, column=1, padx=10, pady=6, sticky=(tk.W, tk.E))
+        ttk.Button(file_frame, text="Choose File...", style="Secondary.TButton", command=self.browse_zip).grid(row=0, column=2, padx=10, pady=6)
+
+        # Date range the export was requested with. A limited range only
+        # includes followers gained inside it, which corrupts Non-Followers.
+        ttk.Label(file_frame, text="Date range of this export:").grid(row=1, column=0, sticky=tk.W, pady=6)
+        range_frame = ttk.Frame(file_frame)
+        range_frame.grid(row=1, column=1, columnspan=2, sticky=tk.W, padx=10, pady=6)
+        ttk.Radiobutton(range_frame, text="All time", value="all", variable=self.range_mode,
+                        command=self._on_range_mode).pack(side=tk.LEFT)
+        ttk.Radiobutton(range_frame, text="Custom  From", value="custom", variable=self.range_mode,
+                        command=self._on_range_mode).pack(side=tk.LEFT, padx=(12, 4))
+        self.from_entry = ttk.Entry(range_frame, textvariable=self.range_from, width=11)
+        self.from_entry.pack(side=tk.LEFT)
+        ttk.Label(range_frame, text="  To").pack(side=tk.LEFT, padx=(0, 4))
+        self.to_entry = ttk.Entry(range_frame, textvariable=self.range_to, width=11)
+        self.to_entry.pack(side=tk.LEFT)
+        ttk.Label(range_frame, text="  (dd/mm/yyyy)", foreground="#86868B").pack(side=tk.LEFT)
+
+        ttk.Label(file_frame, text="Earlier all-time export (optional):").grid(row=2, column=0, sticky=tk.W, pady=6)
+        self.earlier_entry = ttk.Entry(file_frame, textvariable=self.earlier_zip_path, width=50)
+        self.earlier_entry.grid(row=2, column=1, padx=10, pady=6, sticky=(tk.W, tk.E))
+        self.earlier_button = ttk.Button(file_frame, text="Choose File...", style="Secondary.TButton",
+                                         command=self.browse_earlier_zip)
+        self.earlier_button.grid(row=2, column=2, padx=10, pady=6)
+
+        ttk.Label(file_frame,
+                  text="Custom range? Add an earlier all-time export so followers from before the From date are counted.",
+                  foreground="#86868B").grid(row=3, column=0, columnspan=3, sticky=tk.W)
+        ttk.Label(file_frame,
+                  text="Please download HTML files (not JSON) from Instagram's 'Download Your Information' page",
+                  foreground="#FF3B30").grid(row=4, column=0, columnspan=3, sticky=tk.W, pady=6)
+
         button_frame = ttk.Frame(file_frame)
-        button_frame.grid(row=2, column=0, columnspan=3, pady=15)
-        
+        button_frame.grid(row=5, column=0, columnspan=3, pady=10)
         ttk.Button(button_frame, text="Import Data", command=self.import_data).pack()
-    
+
+        self._on_range_mode()
+
+    def _on_range_mode(self):
+        state = "normal" if self.range_mode.get() == "custom" else "disabled"
+        for widget in (self.from_entry, self.to_entry, self.earlier_entry, self.earlier_button):
+            widget.configure(state=state)
+
     def browse_zip(self):
         """Browse for Instagram data zip file."""
         file_path = filedialog.askopenfilename(
@@ -243,107 +277,178 @@ class InstagramManagerApp:
         )
         if file_path:
             self.zip_path.set(file_path)
-            # Set default extract directory to same location as zip
-            default_extract = os.path.join(os.path.dirname(file_path), "instagram_data_extracted")
-            self.extract_dir.set(default_extract)
+            # Instagram puts the export date in the file name; use it as the To date.
+            export_date = export_date_from_filename(file_path)
+            if export_date:
+                self.range_to.set(export_date.strftime("%d/%m/%Y"))
             logger.info(f"Selected zip file: {file_path}")
-    
+
+    def browse_earlier_zip(self):
+        file_path = filedialog.askopenfilename(
+            title="Select an earlier all-time Instagram export",
+            filetypes=[("ZIP files", "*.zip")]
+        )
+        if file_path:
+            self.earlier_zip_path.set(file_path)
+
+    @staticmethod
+    def _parse_user_date(text):
+        return datetime.strptime(text.strip(), "%d/%m/%Y").date()
+
     def import_data(self):
-        """Import and process Instagram data."""
+        """Validate inputs on the UI thread, then process in the background."""
         if not self.zip_path.get():
             messagebox.showerror("Error", "Please select an Instagram data export ZIP file")
             return
-        
-        # Create extract directory if it doesn't exist
-        if not self.extract_dir.get():
-            self.extract_dir.set(os.path.join(os.path.dirname(self.zip_path.get()), "instagram_data_extracted"))
-        
-        if not os.path.exists(self.extract_dir.get()):
-            os.makedirs(self.extract_dir.get())
-        
-        # Extract and process in a separate thread
-        threading.Thread(target=self._process_data, daemon=True).start()
-    
-    def _process_data(self):
+
+        range_start = None
+        if self.range_mode.get() == "custom":
+            try:
+                range_start = self._parse_user_date(self.range_from.get())
+                range_end = self._parse_user_date(self.range_to.get()) if self.range_to.get().strip() else None
+            except ValueError:
+                messagebox.showerror("Error", "Enter dates as dd/mm/yyyy, e.g. 29/11/2025")
+                return
+            if range_end and range_end < range_start:
+                messagebox.showerror("Error", "The To date is before the From date")
+                return
+
+        earlier_zip = self.earlier_zip_path.get().strip() if range_start else ""
+        if earlier_zip and not os.path.exists(earlier_zip):
+            messagebox.showerror("Error", f"Earlier export not found:\n{earlier_zip}")
+            return
+
+        threading.Thread(target=self._process_data,
+                         args=(self.zip_path.get(), range_start, earlier_zip),
+                         daemon=True).start()
+
+    @staticmethod
+    def _follower_files(connections_dir):
+        # Large accounts get followers split across followers_1.html, followers_2.html, ...
+        def number(path):
+            match = re.search(r"followers_(\d+)\.html$", path)
+            return int(match.group(1)) if match else 0
+        return sorted(glob.glob(os.path.join(connections_dir, "followers_*.html")), key=number)
+
+    def _process_data(self, zip_path, range_start, earlier_zip):
         """Background process to extract and parse Instagram data."""
+        # Fresh folder per import: reusing one folder left files from older
+        # exports behind, which then got parsed as if they were current.
+        work_dir = tempfile.mkdtemp(prefix="instagram_manager_")
         try:
+            parser = self.data_parser
+            parser.reset()
             self.status_var.set("Extracting zip file...")
             self.progress_var.set(10)
-            
-            # Extract zip
-            success = self.data_parser.extract_zip(self.zip_path.get(), self.extract_dir.get())
-            if not success:
+
+            extract_dir = os.path.join(work_dir, "main")
+            if not parser.extract_zip(zip_path, extract_dir):
                 self.root.after(0, lambda: messagebox.showerror("Error", "Failed to extract ZIP file"))
                 self.status_var.set("Error extracting data")
                 return
-            
+
+            connections_dir = os.path.join(extract_dir, "connections", "followers_and_following")
+            if not os.path.isdir(connections_dir):
+                self.root.after(0, lambda: messagebox.showerror(
+                    "Error", "No followers data found in this ZIP.\n\n"
+                             "Make sure it's an HTML export that includes 'Followers and following'."))
+                self.status_var.set("No followers data found")
+                return
+
             self.progress_var.set(30)
-            self.status_var.set("Processing follow requests received...")
-            
-            # Find and process HTML files
-            connections_dir = os.path.join(self.extract_dir.get(), "connections", "followers_and_following")
-            
-            # Parse follow requests
-            follow_requests_path = os.path.join(connections_dir, "follow_requests_you've_received.html")
-            if os.path.exists(follow_requests_path):
-                self.data_parser.parse_follow_requests(follow_requests_path)
-            else:
-                logger.warning(f"Follow requests file not found: {follow_requests_path}")
-            
-            self.progress_var.set(40)
-            self.status_var.set("Processing pending follow requests sent...")
-            
-            # Parse pending follow requests sent
-            pending_sent_path = os.path.join(connections_dir, "pending_follow_requests.html")
-            if os.path.exists(pending_sent_path):
-                self.data_parser.parse_pending_sent_requests(pending_sent_path)
-            else:
-                logger.warning(f"Pending requests file not found: {pending_sent_path}")
-                # Try to find the file in a different location
-                for root, dirs, files in os.walk(self.extract_dir.get()):
-                    if "pending_follow_requests.html" in files:
-                        pending_sent_path = os.path.join(root, "pending_follow_requests.html")
-                        self.data_parser.parse_pending_sent_requests(pending_sent_path)
-                        logger.info(f"Found pending requests file at: {pending_sent_path}")
-                        break
-            
+            self.status_var.set("Processing follow requests...")
+            for name, parse in (("follow_requests_you've_received.html", parser.parse_follow_requests),
+                                ("pending_follow_requests.html", parser.parse_pending_sent_requests)):
+                path = os.path.join(connections_dir, name)
+                if os.path.exists(path):
+                    parse(path)
+                else:
+                    logger.warning(f"Not in this export: {name}")
+
             self.progress_var.set(50)
             self.status_var.set("Processing followers...")
-            
-            # Parse followers
-            followers_path = os.path.join(connections_dir, "followers_1.html")
-            if os.path.exists(followers_path):
-                self.data_parser.parse_followers(followers_path)
+            follower_files = self._follower_files(connections_dir)
+            if follower_files:
+                parser.parse_followers(follower_files)
             else:
-                logger.warning(f"Followers file not found: {followers_path}")
-            
-            self.progress_var.set(70)
+                logger.warning(f"No followers files found in: {connections_dir}")
+
+            self.progress_var.set(60)
             self.status_var.set("Processing following...")
-            
-            # Parse following
             following_path = os.path.join(connections_dir, "following.html")
             if os.path.exists(following_path):
-                self.data_parser.parse_following(following_path)
+                parser.parse_following(following_path)
             else:
                 logger.warning(f"Following file not found: {following_path}")
-            
+
+            warnings = []
+            if earlier_zip:
+                self.progress_var.set(75)
+                self.status_var.set("Adding followers from earlier export...")
+                warnings += self._merge_earlier_export(earlier_zip, range_start, os.path.join(work_dir, "earlier"))
+            elif range_start:
+                warnings.append(
+                    f"This export only lists people who followed you from {range_start:%d/%m/%Y} onward.\n\n"
+                    "Anyone who followed you before that will wrongly appear in Non-Followers.\n\n"
+                    "Fix: add an earlier all-time export, or re-download with Date range: All time.")
+            elif parser.looks_partial():
+                warnings.append(
+                    f"Your oldest follower in this export is from {parser.oldest_follower_date():%d/%m/%Y}, "
+                    "much later than the accounts you follow. The export was probably made with a limited "
+                    "date range, so Non-Followers will include people who do follow you.\n\n"
+                    "Fix: choose Custom and add an earlier all-time export, or re-download with Date range: All time.")
+
             self.progress_var.set(90)
             self.status_var.set("Finding non-followers...")
-            
-            # Find non-followers
-            self.data_parser.find_non_followers()
-            
+            parser.find_non_followers()
+
             self.progress_var.set(100)
-            self.status_var.set("Data processing complete")
-            
-            # Update UI
-            self.root.after(0, self.update_ui)
-            
+            self.status_var.set("Data processing complete" + (" (see warning)" if warnings else ""))
+            self.root.after(0, lambda: self._finish_import(warnings))
+
         except Exception as e:
             logger.error(f"Error processing data: {e}", exc_info=True)
             self.root.after(0, lambda: messagebox.showerror("Error", f"Failed to process data: {str(e)}"))
             self.status_var.set("Error processing data")
-    
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def _merge_earlier_export(self, earlier_zip, range_start, extract_dir):
+        """Merge followers from an earlier export. Returns warning messages about coverage gaps."""
+        warnings = []
+        earlier = InstagramDataParser()
+        if not earlier.extract_zip(earlier_zip, extract_dir):
+            return ["Could not open the earlier export ZIP, so it was not used."]
+
+        connections_dir = os.path.join(extract_dir, "connections", "followers_and_following")
+        follower_files = self._follower_files(connections_dir)
+        if not follower_files:
+            return ["The earlier export has no followers files, so it was not used."]
+        earlier.parse_followers(follower_files)
+        following_path = os.path.join(connections_dir, "following.html")
+        if os.path.exists(following_path):
+            earlier.parse_following(following_path)
+
+        if earlier.looks_partial():
+            warnings.append("The earlier export also looks like a limited date range, so some "
+                            "followers may still be missing. Use an all-time export there.")
+
+        earlier_end = export_date_from_filename(earlier_zip)
+        if earlier_end and earlier_end < range_start - timedelta(days=1):
+            warnings.append(
+                f"The earlier export ends {earlier_end:%d/%m/%Y} but this one starts {range_start:%d/%m/%Y}. "
+                "People who followed you in between are missing and will show as Non-Followers.")
+
+        before = len(self.data_parser.followers)
+        self.data_parser.merge_followers(earlier.followers)
+        logger.info(f"Merged {len(self.data_parser.followers) - before} followers from {earlier_zip}")
+        return warnings
+
+    def _finish_import(self, warnings):
+        self.update_ui()
+        for message in warnings:
+            messagebox.showwarning("Check your export's date range", message)
+
     def update_ui(self):
         """Update all UI elements with the parsed data."""
         self.requests_view.update_view()
